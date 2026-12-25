@@ -28,7 +28,8 @@ function findNode() {
   const candidates = [];
   if (process.env.DSH_NODE) candidates.push(process.env.DSH_NODE);
   if (process.resourcesPath) {
-    candidates.push(path.join(process.resourcesPath, "runtime", "primary-runtime", "dependencies", "node", "bin", "node.exe"));
+    const nodeBin = process.platform === "win32" ? "node.exe" : "node";
+    candidates.push(path.join(process.resourcesPath, "runtime", "primary-runtime", "dependencies", "node", "bin", nodeBin));
   }
   for (const p of candidates) {
     try { if (fs.existsSync(p)) return { exe: p, electron: false }; } catch {}
