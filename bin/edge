@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# dsh-edge-companion CLI — macOS port of bin/edge.cmd (bash + curl, no deps)
+set -euo pipefail
+BASE="${DSHEDGE_BASE:-http://127.0.0.1:8766}"
+
+usage() {
+  cat <<'H'
+usage: edge <command> [args]
+  status | engine | tabs
+  open <url> [--background]            new tab and wait for load
+  goto <tabId> <url> | close <tabId> | activate <tabId>
+  snapshot <tabId> [--interactive]     ARIA-style DOM tree; ref for click/fill
+  text <tabId> [cssSelector]
+  click <tabId> <ref> | click <tabId> --x N --y N [--double] [--button right]
+  hover <tabId> <ref>
+  fill <tabId> <ref> @value.txt
+  type <tabId> @text.txt [ref] | press <tabId> <key> [ref]
+  scroll <tabId> <ref> | scroll <tabId> --dx N --dy N | scroll <tabId> --x N --y N
+  eval <tabId> @expr.js
+  cdp <tabId> <Method> [@params.json]  raw CDP passthrough
+  shot <tabId> <out.png>
+  questions <tabId> | fill-answers <tabId> @answers.json
+  sessions | say <text> | stop | select <id> | shutdown
+Env: DSHEDGE_BASE (default http://127.0.0.1:8766)
+H
+  exit 1
+}
+
+req() { # method path [json-body]
+  local method="$1" path="$2" body="${3:-}"
+  if [ -n "$body" ]; then
+    curl -sS -X "$method" -H 'content-type: application/json' -d "$body" "$BASE$path"
+  else
+    curl -sS -X "$method" "$BASE$path"
+  fi
+}
+read_at() { case "$1" in @*) cat "${1#@}";; *) printf '%s' "$1";; esac; }
+jstr() { python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.argv[1]))' "$1"; }
+
+[ $# -ge 1 ] || usage
+cmd="$1"; shift
+
+case "$cmd" in
+  status)    req GET /status | python3 -m json.tool ;;
+  engine)    req GET /engine | python3 -m json.tool ;;
+  tabs)      req GET /tabs | python3 -m json.tool ;;
+  sessions)  req GET /sessions | python3 -m json.tool ;;
+  shutdown)  req POST /shutdown ;;
+  say)       [ $# -ge 1 ] || usage; req POST /session/say "{\"text\":$(jstr "$*")}" ;;
+  stop)      req POST /session/stop ;;
+  select)    [ $# -ge 1 ] || usage; req POST /session/select "{\"id\":$(jstr "$1")}" ;;
+  open)      url="${1:?url}"; shift
+             active=true; [ "${1:-}" = "--background" ] && { active=false; shift; }
+             req POST /tabs "{\"url\":$(jstr "$url"),\"active\":$active}" | python3 -m json.tool ;;
+  goto)      id="${1:?tabId}"; url="${2:?url}"; req POST "/tabs/$id/goto" "{\"url\":$(jstr "$url")}" | python3 -m json.tool ;;
+  close)     req POST "/tabs/${1:?tabId}/close" ;;
+  activate)  req POST "/tabs/${1:?tabId}/activate" ;;
+  snapshot)  id="${1:?tabId}"; shift
+             q=""; [ "${1:-}" = "--interactive" ] && q="?interactive=1"
+             req GET "/tabs/$id/snapshot$q" | python3 -m json.tool ;;
+  text)      id="${1:?tabId}"; sel="${2:-}"
+             if [ -n "$sel" ]; then req GET "/tabs/$id/text?selector=$(python3 -c 'import urllib.parse,sys; sys.stdout.write(urllib.parse.quote(sys.argv[1]))' "$sel")" | python3 -m json.tool
+             else req GET "/tabs/$id/text" | python3 -m json.tool; fi ;;
+  click)     id="${1:?tabId}"; shift
+             if [ "${1:-}" = "--x" ]; then x="$2"; y="$3"; shift 3
+               extra=""; [ "${1:-}" = "--double" ] && { extra=',"double":true'; shift; }
+               [ "${1:-}" = "--button" ] && { extra="$extra,\"button\":\"$2\""; shift 2; }
+               req POST "/tabs/$id/click" "{\"x\":$x,\"y\":$y$extra}"
+             else ref="${1:?ref}"; shift
+               extra=""; [ "${1:-}" = "--double" ] && { extra=',"double":true'; shift; }
+               req POST "/tabs/$id/click" "{\"ref\":$(jstr "$ref")$extra}"; fi ;;
+  hover)     req POST "/tabs/${1:?tabId}/hover" "{\"ref\":$(jstr "${2:?ref}")}" ;;
+  fill)      id="${1:?tabId}"; ref="${2:?ref}"; value="$(read_at "${3:?@value}")"
+             req POST "/tabs/$id/fill" "{\"ref\":$(jstr "$ref"),\"value\":$(jstr "$value")}" ;;
+  type)      id="${1:?tabId}"; text="$(read_at "${2:?@text}")"; ref="${3:-}"
+             if [ -n "$ref" ]; then req POST "/tabs/$id/type" "{\"text\":$(jstr "$text"),\"ref\":$(jstr "$ref")}"
+             else req POST "/tabs/$id/type" "{\"text\":$(jstr "$text")}"; fi ;;
+  press)     id="${1:?tabId}"; key="${2:?key}"; ref="${3:-}"
+             if [ -n "$ref" ]; then req POST "/tabs/$id/press" "{\"key\":$(jstr "$key"),\"ref\":$(jstr "$ref")}"
+             else req POST "/tabs/$id/press" "{\"key\":$(jstr "$key")}"; fi ;;
+  scroll)    id="${1:?tabId}"; shift
+             if [ $# -ge 1 ] && [ "$1" != "--dx" ] && [ "$1" != "--x" ]; then
+               req POST "/tabs/$id/scroll" "{\"ref\":$(jstr "$1")}"
+             elif [ "${1:-}" = "--dx" ]; then req POST "/tabs/$id/scroll" "{\"dx\":$2,\"dy\":${4:-0}}"
+             elif [ "${1:-}" = "--x" ]; then req POST "/tabs/$id/scroll" "{\"x\":$2,\"y\":${4:-0}}"
+             else usage; fi ;;
+  eval)      id="${1:?tabId}"; expr="$(read_at "${2:?@expr}")"
+             req POST "/tabs/$id/eval" "{\"expression\":$(jstr "$expr")}" | python3 -m json.tool ;;
+  cdp)       id="${1:?tabId}"; method="${2:?method}"; params="${3:-}"
+             if [ -n "$params" ]; then body="{\"method\":$(jstr "$method"),\"params\":$(read_at "$params")}"
+             else body="{\"method\":$(jstr "$method")}"; fi
+             req POST "/tabs/$id/cdp" "$body" | python3 -m json.tool ;;
+  shot)      id="${1:?tabId}"; out="${2:?out.png}"
+             curl -sS -o "$out" "$BASE/tabs/$id/screenshot" && echo "saved: $out" ;;
+  questions) req GET "/tabs/${1:?tabId}/questions" | python3 -m json.tool ;;
+  fill-answers) id="${1:?tabId}"; body="$(read_at "${2:?@answers.json}")"
+             req POST "/tabs/$id/fill-answers" "$body" | python3 -m json.tool ;;
+  *) usage ;;
+esac

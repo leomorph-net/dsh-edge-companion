@@ -86,10 +86,20 @@ function bridgeNodeExe() {
   if (base === "node.exe" || base === "node") return process.execPath;
   const r = resolveDsh();
   if (!r.error) {
-    const cand = path.join(r.root, "resources", "runtime", "primary-runtime", "dependencies", "node", "bin", "node.exe");
+    const nodeBin = process.platform === "win32" ? "node.exe" : "node";
+    const cand = path.join(r.root, "resources", "runtime", "primary-runtime", "dependencies", "node", "bin", nodeBin);
     try { if (fs.existsSync(cand)) return cand; } catch {}
   }
   return "";
+}
+
+// 结束整个进程树：Windows 用 taskkill /T /F；POSIX 直接 SIGKILL（未开进程组时退化为单进程）
+function stopProcessTree(pid) {
+  if (process.platform === "win32") {
+    try { execFile("taskkill", ["/pid", String(pid), "/T", "/F"], () => {}); } catch {}
+    return;
+  }
+  try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
 }
 
 class HttpError extends Error {
@@ -1078,7 +1088,7 @@ async function sessionStop() {
   }
   if (worker.child && worker.running) {
     worker.killing = true;
-    try { execFile("taskkill", ["/pid", String(worker.child.pid), "/T", "/F"], () => {}); } catch {}
+    try { stopProcessTree(worker.child.pid); } catch {}
     appendEvent("system", { text: "已停止无头 DSH 工作进程" });
     return { ok: true, host: false };
   }
@@ -1178,7 +1188,7 @@ function autoWakeOn() {
 // ---- DeepSeek Harness 安装探测 ----
 
 const CLI_REL = path.join("resources", "app.asar", "dsh", "node_modules", "@deepseek-ai", "dsh-desktop-host", "lib", "cli.js");
-const APP_NAME = "DeepSeek Harness.exe";
+const APP_NAME = process.platform === "win32" ? "DeepSeek Harness.exe" : "DeepSeek Harness";
 let dshResolved = null;
 
 function rootFrom(p) {
@@ -1188,8 +1198,13 @@ function rootFrom(p) {
   catch { cur = path.dirname(p); }
   for (let i = 0; i < 6; i++) {
     try {
-      if (fs.existsSync(path.join(cur, APP_NAME)) && fs.existsSync(path.join(cur, "resources", "app.asar"))) {
-        return { root: cur, exe: path.join(cur, APP_NAME), cliJs: path.join(cur, CLI_REL) };
+      // Windows: <root>/DeepSeek Harness.exe；mac: <root>/MacOS/DeepSeek Harness
+      const exeNames = process.platform === "win32"
+        ? [APP_NAME]
+        : [path.join("MacOS", APP_NAME), APP_NAME];
+      const exeRel = exeNames.find((n) => fs.existsSync(path.join(cur, n)));
+      if (exeRel !== undefined && fs.existsSync(path.join(cur, "resources", "app.asar"))) {
+        return { root: cur, exe: path.join(cur, exeRel), cliJs: path.join(cur, CLI_REL) };
       }
     } catch {}
     const up = path.dirname(cur);
@@ -1202,6 +1217,7 @@ function rootFrom(p) {
 // 从 Windows 卸载信息里找 DSH 安装目录（装到任意盘/任意目录也能自动发现）
 let registryDshCache;
 function registryDshRoot() {
+  if (process.platform !== "win32") { registryDshCache = ""; return ""; }
   if (registryDshCache !== undefined) return registryDshCache;
   const bases = [
     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
@@ -1243,7 +1259,7 @@ function resolveDsh(force = false) {
   push(process.env.DSH_EXE);
   push(process.env.DSH_CLI);
   // 从自身运行时反推（用 DSH 自带 node 跑桥接时）
-  const m = /^(.*?)[\\/]resources[\\/]runtime[\\/]primary-runtime[\\/]dependencies[\\/]node[\\/]bin[\\/]node\.exe$/i.exec(process.execPath);
+  const m = /^(.*?)[\\/]resources[\\/]runtime[\\/]primary-runtime[\\/]dependencies[\\/]node[\\/]bin[\\/]node(?:\.exe)?$/i.exec(process.execPath);
   if (m) push(m[1]);
   // Windows 卸载信息里的安装目录
   push(registryDshRoot());
@@ -1255,12 +1271,18 @@ function resolveDsh(force = false) {
     if (base) push(path.join(base, "DeepSeek Harness"));
   }
   for (const drive of ["C:", "D:", "E:"]) push(`${drive}\\DeepSeek Harness`);
-  // PATH 里的 dsh.cmd
+  // PATH 里的 dsh.cmd（Windows）/ dsh（macOS/Linux）
   const pathDirs = String(process.env.PATH || "").split(path.delimiter);
   for (const dir of pathDirs) {
     if (!dir) continue;
-    const cmd = path.join(dir, "dsh.cmd");
-    try { if (fs.existsSync(cmd)) push(cmd); } catch {}
+    for (const name of (process.platform === "win32" ? ["dsh.cmd", "dsh.exe"] : ["dsh"])) {
+      const cmd = path.join(dir, name);
+      try { if (fs.existsSync(cmd)) push(cmd); } catch {}
+    }
+  }
+  if (process.platform === "darwin") {
+    push("/Applications/DeepSeek Harness.app/Contents/MacOS");
+    push(path.join(os.homedir(), "Applications", "DeepSeek Harness.app", "Contents", "MacOS"));
   }
 
   for (const c of candidates) {
@@ -1334,7 +1356,7 @@ function summarizeInput(input) {
 }
 
 function enginePrompt(instructions, resuming) {
-  const edgeCmd = path.join(ROOT_DIR, "bin", "edge.cmd");
+  const edgeCmd = path.join(ROOT_DIR, "bin", process.platform === "win32" ? "edge.cmd" : "edge");
   const instr = instructions.map((x, i) => `${i + 1}. ${x.text}`).join("\n");
   const lines = [
     "你是 Edge 侧边栏联动的 DSH 工作进程（无头运行，没有界面）。用户通过 Edge 侧边栏给你下指令，你在本机操作真实 Edge 浏览器并给出结论。",
@@ -1576,7 +1598,7 @@ async function runEngine(instructions, reason) {
     log("engine timeout after", d.timeoutMs, "ms, killing");
     killedByTimeout = true;
     worker.killing = true;
-    if (child.pid) execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], () => {});
+    if (child.pid) stopProcessTree(child.pid);
   }, Number(d.timeoutMs) || 1800000);
 
   // 镜像看门狗：8 秒还读不到会话日志就回退到 --json 流式投影
